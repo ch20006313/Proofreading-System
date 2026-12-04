@@ -177,7 +177,7 @@ def check_remark_completeness(col_R_val, skip_rule9=False):
     for keywords, expected_phrase in REMARK_RULES_EXACT:
         if any(kw in col_R_val for kw in keywords):
             if expected_phrase not in col_R_val:
-                errors.append(f"備註不完整，應包含完整文字「{expected_phrase}」")
+                errors.append(f"應包含完整文字「{expected_phrase}」")
 
     # 獨立檢核第 (9) 項（若本列已由小計/合計面積規則接管，則略過以免矛盾或重複）
     if not skip_rule9:
@@ -193,9 +193,37 @@ def check_remark_completeness(col_R_val, skip_rule9=False):
                 trigger_rule9 = True
 
         if trigger_rule9 and not any(phrase in col_R_val for phrase in rule9_phrases):
-            errors.append("備註不完整，應包含完整文字「正常種植,最大種植面積」或「正常種植，最大種植面積」")
+            errors.append("應包含完整文字「正常種植,最大種植面積」或「正常種植，最大種植面積」")
 
     return errors
+def get_error_priority(err_msg):
+    """
+    錯誤排序優先順序：
+    0: 超植 (優先)
+    1: 文字顯示錯誤
+    2: 數字計算錯誤
+    3: 其他錯誤
+    """
+    if "超植" in err_msg:
+        return 0
+    text_keywords = ("應包含完整文字", "應出現「", "不應出現「", "字眼", "應為「", "逕為查估")
+    if any(kw in err_msg for kw in text_keywords):
+        return 1
+    calc_keywords = ("運算錯誤", "數值錯誤", "加總", "總計金額", "單價", "格式非數字", "S7 數值", "應顯示 0", "應為 ")
+    if any(kw in err_msg for kw in calc_keywords):
+        return 2
+    return 3
+
+def sort_and_format_errors(errors):
+    """依「超植 > 文字顯示錯誤 > 數字計算錯誤」排序、去重，複數錯誤自動編號並逐列分行"""
+    unique_errors = list(dict.fromkeys(errors))
+    sorted_errors = sorted(unique_errors, key=get_error_priority)
+    if len(sorted_errors) > 1:
+        tooltip_text = "\n".join(f"{i}. {msg}" for i, msg in enumerate(sorted_errors, 1))
+    else:
+        tooltip_text = sorted_errors[0] if sorted_errors else ""
+    log_text = "；".join(sorted_errors)
+    return tooltip_text, log_text
 
 # 內建農作物數據庫
 CROP_DB = {
@@ -2210,8 +2238,44 @@ HTML_TEMPLATE = """
         .cell-valid { background-color: #eafaf1; color: #27ae60; }
         .cell-empty { background-color: #f9f9f9; color: #ccc; }
         .cell-error { background-color: #fadbd8; color: #c0392b; border: 2px solid #e74c3c !important; font-weight: bold; cursor: help; }
-        .tooltip { position: absolute; background-color: rgba(0,0,0,0.88); color: #fff; padding: 8px 12px; border-radius: 6px; font-size: 12px; font-weight: normal; bottom: 115%; left: 50%; transform: translateX(-50%); white-space: nowrap; opacity: 0; visibility: hidden; z-index: 9999; pointer-events: none; }
+        .tooltip {
+            position: absolute;
+            background-color: rgba(0,0,0,0.9);
+            color: #fff;
+            padding: 8px 12px;
+            border-radius: 6px;
+            font-size: 12px;
+            font-weight: normal;
+            line-height: 1.5;
+            text-align: left;
+            bottom: 115%;
+            left: 50%;
+            transform: translateX(-50%);
+            width: max-content;
+            max-width: 300px;
+            white-space: pre-line;
+            word-break: break-word;
+            overflow-wrap: anywhere;
+            opacity: 0;
+            visibility: hidden;
+            z-index: 9999;
+            pointer-events: none;
+            box-shadow: 0 4px 12px rgba(0,0,0,0.25);
+        }
         .excel-map th .tooltip { bottom: auto; top: 110%; }
+        /* 最右側 R、S 欄改由右往左展開，避免提示框被捲軸邊界裁切 */
+        .excel-map td:nth-last-child(-n+2) .tooltip,
+        .excel-map th:nth-last-child(-n+2) .tooltip {
+            left: auto;
+            right: 0;
+            transform: none;
+        }
+        /* 最左側 B 欄改由左往右展開 */
+        .excel-map td:nth-child(2) .tooltip,
+        .excel-map th:nth-child(2) .tooltip {
+            left: 0;
+            transform: none;
+        }
         .cell-error:hover .tooltip, .special-warning:hover .tooltip, th.col-width-error:hover .tooltip { opacity: 1; visibility: visible; }
         .sheet-container { border: 2px solid #e0e0e0; border-radius: 8px; padding: 18px; margin-bottom: 35px; background: #fafbfc; }
         .sheet-title { margin-top: 0; color: #34495e; border-bottom: 2px solid #bdc3c7; padding: 10px; border-radius: 4px; transition: 0.2s; scroll-margin-top: 20px; cursor: pointer; display: flex; justify-content: space-between; }
@@ -2664,6 +2728,15 @@ def background_process_excel(task_id, filepath, original_filename):
                                     f"J{tot_r}面積合計({j_tot_disp})超過S7({s7_disp})且未超過1.2倍({max_disp})，"
                                     f"R欄應出現「正常種植,最大種植面積 {s7_disp}*1.2={max_disp}㎡」"
                                 )
+                    else:
+                        # 需求 2：J 欄面積合計超過 S7 的 1.2 倍 (四捨五入至小數點第二位)，所有小計/合計列之 R 欄應出現「超植」
+                        for target_r in grp_rows:
+                            r_val_str = str(get_cell_value_safe(ws_data, target_r, 18, merged_ranges) or "").strip()
+                            if "超植" not in r_val_str:
+                                add_summary_r_err(
+                                    target_r,
+                                    f"超植檢核：J{tot_r}面積合計({j_tot_disp})超過S7的1.2倍({max_disp})，R欄應出現「超植」"
+                                )
 
             # 規則 2：若 M1 包含「逕為查估」，所有「小計／合計」列之 R 欄皆應出現「逕為查估」
             if is_direct_survey:
@@ -2853,8 +2926,12 @@ def background_process_excel(task_id, filepath, original_filename):
 
                     if raw_val is None or str(raw_val).strip() == "":
                         if row_calc_errors[col]:
-                            err_msg = "、".join(row_calc_errors[col])
-                            map_data[(row, col)] = {'status': 'error', 'text': '(空)', 'error': err_msg}
+                            tooltip_msg, log_msg = sort_and_format_errors(row_calc_errors[col])
+                            map_data[(row, col)] = {'status': 'error', 'text': '(空)', 'error': tooltip_msg}
+                            error_list.append(f"❌ {coord}: {log_msg}")
+                        else:
+                            map_data[(row, col)] = {'status': 'empty', 'text': ''}
+                        continue
                             error_list.append(f"❌ {coord}: {err_msg}")
                         else:
                             map_data[(row, col)] = {'status': 'empty', 'text': ''}
@@ -2896,10 +2973,10 @@ def background_process_excel(task_id, filepath, original_filename):
                     display_text = val_str[:max_len] + '..' if len(val_str) > max_len else val_str
                     
                     if errors:
-                        err_msg = "、".join(errors)
+                        tooltip_msg, log_msg = sort_and_format_errors(errors)
                         status = 'special' if is_special else 'error'
-                        map_data[(row, col)] = {'status': status, 'text': display_text, 'error': err_msg}
-                        error_list.append(f"{'🟪' if is_special else '❌'} {coord}: {err_msg}")
+                        map_data[(row, col)] = {'status': status, 'text': display_text, 'error': tooltip_msg}
+                        error_list.append(f"{'🟪' if is_special else '❌'} {coord}: {log_msg}")
                     else:
                         map_data[(row, col)] = {'status': 'valid', 'text': display_text}
             
