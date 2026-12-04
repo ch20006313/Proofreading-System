@@ -75,6 +75,47 @@ def get_cell_value_safe(ws, row, col, merged_ranges):
             return ws.cell(row=min_row, column=min_col).value
     return ws.cell(row=row, column=col).value
 
+def resolve_merged_anchor(row, col, merged_ranges):
+    """若 (row, col) 位於合併儲存格內，回傳左上角主格座標"""
+    for mr in merged_ranges:
+        min_col, min_row, max_mr_col, mr_max_row = mr.bounds
+        if min_row <= row <= mr_max_row and min_col <= col <= max_mr_col:
+            return min_row, min_col
+    return row, col
+
+def is_vertical_merge_continuation(row, col, merged_ranges):
+    """判斷 (row, col) 是否為直向合併儲存格的非首列（避免重複判讀同一合計列）"""
+    for mr in merged_ranges:
+        min_col, min_row, max_mr_col, mr_max_row = mr.bounds
+        if min_row <= row <= mr_max_row and min_col <= col <= max_mr_col:
+            return row > min_row
+    return False
+
+def has_valid_max_area_remark(text, s7_dec, max_area_dec):
+    """
+    檢核 R 欄是否包含「正常種植,最大種植面積」(全半形逗號皆可，可換行)
+    及其後方之「S7*1.2=結果㎡」計算文字（結果以四捨五入至小數點第二位比對）。
+    """
+    if not text:
+        return False
+    pattern = re.compile(
+        r'正常種植[,，]\s*最大種植面積[\s:：]*'
+        r'([0-9,]+(?:\.[0-9]+)?)\s*[*×]\s*([0-9]+(?:\.[0-9]+)?)\s*=\s*([0-9,]+(?:\.[0-9]+)?)\s*㎡'
+    )
+    for m in pattern.finditer(text):
+        left_dec = to_decimal(m.group(1))
+        mul_dec = to_decimal(m.group(2))
+        res_dec = to_decimal(m.group(3))
+        if left_dec is None or mul_dec is None or res_dec is None:
+            continue
+        if (
+            abs(left_dec - s7_dec) <= Decimal('0.0001')
+            and mul_dec == Decimal('1.2')
+            and res_dec == max_area_dec
+        ):
+            return True
+    return False
+
 def should_skip_sheet(sheet_name):
     """需求 3：判斷是否跳過該工作表"""
     stripped = sheet_name.strip()
@@ -126,8 +167,8 @@ def get_column_widths_info(ws, cols):
         })
     return width_report, width_errors
 
-def check_remark_completeness(col_R_val):
-    """需求 5：檢核 R10 起備註欄位 11 項標準用語是否完整"""
+def check_remark_completeness(col_R_val, skip_rule9=False):
+    """檢核 R10 起備註欄位 11 項標準用語是否完整"""
     errors = []
     if not col_R_val:
         return errors
@@ -138,21 +179,21 @@ def check_remark_completeness(col_R_val):
             if expected_phrase not in col_R_val:
                 errors.append(f"備註不完整，應包含完整文字「{expected_phrase}」")
 
-    # 獨立檢核第 (9) 項：同時接受半形與全形逗號，並避免第 (10)、(11) 項誤觸「面積」關鍵字
-    rule9_phrases = ("正常種植,最大種植面積", "正常種植，最大種植面積")
-    text_for_rule9 = col_R_val.replace("位工程用地邊緣界址線上，不計入面積計算", "").replace("實際可種植面積", "")
-    has_rule10_or_11_kw = any(kw in text_for_rule9 for kw in ["邊緣", "界址", "可種植"])
+    # 獨立檢核第 (9) 項（若本列已由小計/合計面積規則接管，則略過以免矛盾或重複）
+    if not skip_rule9:
+        rule9_phrases = ("正常種植,最大種植面積", "正常種植，最大種植面積")
+        text_for_rule9 = col_R_val.replace("位工程用地邊緣界址線上，不計入面積計算", "").replace("實際可種植面積", "")
+        has_rule10_or_11_kw = any(kw in text_for_rule9 for kw in ["邊緣", "界址", "可種植"])
 
-    trigger_rule9 = False
-    if "最大" in text_for_rule9:
-        trigger_rule9 = True
-    elif "面積" in text_for_rule9:
-        # 若僅存在邊緣/界址/可種植殘缺字眼且未提「正常種植」，不重複觸發第 9 項
-        if not has_rule10_or_11_kw or "正常種植" in text_for_rule9:
+        trigger_rule9 = False
+        if "最大" in text_for_rule9:
             trigger_rule9 = True
+        elif "面積" in text_for_rule9:
+            if not has_rule10_or_11_kw or "正常種植" in text_for_rule9:
+                trigger_rule9 = True
 
-    if trigger_rule9 and not any(phrase in col_R_val for phrase in rule9_phrases):
-        errors.append("備註不完整，應包含完整文字「正常種植,最大種植面積」或「正常種植，最大種植面積」")
+        if trigger_rule9 and not any(phrase in col_R_val for phrase in rule9_phrases):
+            errors.append("備註不完整，應包含完整文字「正常種植,最大種植面積」或「正常種植，最大種植面積」")
 
     return errors
 
@@ -2554,6 +2595,82 @@ def background_process_excel(task_id, filepath, original_filename):
             e7_val = str(get_cell_value_safe(ws_data, 7, 5, merged_ranges) or "").strip()
             is_public_land = ("公有地" in m1_val)
             is_leased = ("承租" in e7_val)
+            is_direct_survey = ("逕為查估" in m1_val)
+
+            # ---------------- 【預掃描「小計／合計」列：檢核 J欄面積合計 vs S7 與 M1「逕為查估」】 ----------------
+            summary_r_errors = {}        # {(target_row, target_col): [err_msg, ...]}
+            summary_r_skip_rule9 = set() # 由面積規則接管之列，避免重複觸發一般備註第 9 項
+
+            def add_summary_r_err(r_idx, msg):
+                anchor_r, anchor_c = resolve_merged_anchor(r_idx, 18, merged_ranges)
+                if anchor_c not in DISPLAY_COLS:
+                    anchor_r, anchor_c = r_idx, 18
+                summary_r_errors.setdefault((anchor_r, anchor_c), []).append(msg)
+
+            s7_area_dec = to_decimal(get_cell_value_safe(ws_data, 7, 19, merged_ranges))
+            if s7_area_dec is not None:
+                s7_area_dec = custom_round(s7_area_dec, 4)
+
+            all_summary_rows = []
+            pending_subtotals = []
+            total_groups = []  # [(total_row, j_total_dec, [該組所有小計與合計列]), ...]
+
+            for r_scan in range(10, max_row + 1):
+                if is_vertical_merge_continuation(r_scan, 2, merged_ranges):
+                    continue
+                b_raw_scan = get_cell_value_safe(ws_data, r_scan, 2, merged_ranges)
+                b_clean_scan = re.sub(r'\s+', '', str(b_raw_scan or ""))
+                is_sub = ("小計" in b_clean_scan)
+                is_tot = ("合計" in b_clean_scan)
+
+                if is_sub or is_tot:
+                    all_summary_rows.append(r_scan)
+                if is_sub and not is_tot:
+                    pending_subtotals.append(r_scan)
+                elif is_tot:
+                    j_tot_raw = get_cell_value_safe(ws_data, r_scan, 10, merged_ranges)
+                    j_tot_dec = to_decimal(j_tot_raw)
+                    total_groups.append((r_scan, j_tot_dec, pending_subtotals + [r_scan]))
+                    pending_subtotals = []
+
+            # 規則 1：J 欄面積合計與 S7 面積 / S7*1.2 比對，檢核對應「小計／合計」列之 R 欄
+            if s7_area_dec is not None:
+                s7_max_1_2 = custom_round(s7_area_dec * Decimal('1.2'), 2)
+                s7_disp = format_dec(s7_area_dec)
+                max_disp = format_dec(s7_max_1_2)
+                forbidden_area_kws = ("正常種植,最大種植面積", "正常種植，最大種植面積", "正常種植", "最大種植面積")
+
+                for tot_r, j_tot_dec, grp_rows in total_groups:
+                    if j_tot_dec is None:
+                        continue
+                    j_tot_disp = format_dec(custom_round(j_tot_dec, 4))
+
+                    if j_tot_dec <= s7_area_dec:
+                        for target_r in grp_rows:
+                            summary_r_skip_rule9.add(target_r)
+                            r_val_str = str(get_cell_value_safe(ws_data, target_r, 18, merged_ranges) or "").strip()
+                            if any(kw in r_val_str for kw in forbidden_area_kws):
+                                add_summary_r_err(
+                                    target_r,
+                                    f"J{tot_r}面積合計({j_tot_disp})未超過S7({s7_disp})，R欄不應出現「正常種植／最大種植面積」字眼"
+                                )
+                    elif j_tot_dec <= s7_max_1_2:
+                        for target_r in grp_rows:
+                            summary_r_skip_rule9.add(target_r)
+                            r_val_str = str(get_cell_value_safe(ws_data, target_r, 18, merged_ranges) or "").strip()
+                            if not has_valid_max_area_remark(r_val_str, s7_area_dec, s7_max_1_2):
+                                add_summary_r_err(
+                                    target_r,
+                                    f"J{tot_r}面積合計({j_tot_disp})超過S7({s7_disp})且未超過1.2倍({max_disp})，"
+                                    f"R欄應出現「正常種植,最大種植面積 {s7_disp}*1.2={max_disp}㎡」"
+                                )
+
+            # 規則 2：若 M1 包含「逕為查估」，所有「小計／合計」列之 R 欄皆應出現「逕為查估」
+            if is_direct_survey:
+                for target_r in all_summary_rows:
+                    r_val_str = str(get_cell_value_safe(ws_data, target_r, 18, merged_ranges) or "").strip()
+                    if "逕為查估" not in r_val_str:
+                        add_summary_r_err(target_r, "M1包含「逕為查估」，R欄應出現「逕為查估」")
 
             for row in range(1, max_row + 1):
                 row_calc_errors = {c: [] for c in range(1, max_col + 1)}
@@ -2561,6 +2678,10 @@ def background_process_excel(task_id, filepath, original_filename):
 
                 # 掛載 S7 面積異常錯誤
                 if row == s7_target_row and s7_extra_errors:
+                # 掛載「小計／合計」列之 R 欄面積與逕為查估檢核錯誤
+                for (err_r, err_c), err_msgs in summary_r_errors.items():
+                    if err_r == row:
+                        row_calc_errors[err_c].extend(err_msgs)
                     row_calc_errors[s7_target_col].extend(s7_extra_errors)
                 
                 # 完整讀取包含隱藏欄 (A、E、F 等) 在內的數值
@@ -2572,7 +2693,7 @@ def background_process_excel(task_id, filepath, original_filename):
 
                 # ---------------- 【需求 5：R10 之後備註文字完整性檢核】 ----------------
                 if row >= 10 and col_R_val:
-                    remark_errs = check_remark_completeness(col_R_val)
+                    remark_errs = check_remark_completeness(col_R_val, skip_rule9=(row in summary_r_skip_rule9))
                     if remark_errs:
                         row_calc_errors[18].extend(remark_errs)
 
@@ -2722,13 +2843,13 @@ def background_process_excel(task_id, filepath, original_filename):
                             break
 
                     # 若為 S7 強制錯誤提示格，即使原屬合併副格仍顯示錯誤內容
-                    is_forced_s7_err = (row == s7_target_row and col == s7_target_col and len(row_calc_errors[col]) > 0)
+                    is_forced_err = len(row_calc_errors[col]) > 0
 
-                    if is_phantom and not is_forced_s7_err:
+                    if is_phantom and not is_forced_err:
                         map_data[(row, col)] = {'status': 'empty', 'text': ''}
                         continue
 
-                    raw_val = get_cell_value_safe(ws_data, row, col, merged_ranges) if is_forced_s7_err else cell_data.value
+                    raw_val = get_cell_value_safe(ws_data, row, col, merged_ranges) if is_forced_err else cell_data.value
 
                     if raw_val is None or str(raw_val).strip() == "":
                         if row_calc_errors[col]:
